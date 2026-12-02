@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # ==============================================================================
 # GURUSUITE AI - GITIGNORE CONFIGURATION (PRODUCTION READY)
 # ==============================================================================
@@ -33,3 +34,10 @@ desktop.ini
 .env.development.local
 .env.test.local
 .env.production.local
+=======
+node_modules
+dist
+.env
+.env.local
+.DS_Store
+>>>>>>> 517a91adb6ca17841df7c0c38cca121214509d0f
