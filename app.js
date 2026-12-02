@@ -4862,7 +4862,8 @@ ${raw.slice(0, 14000)}`;
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = (state.currentPackage.title || 'Naskah_Soal').replace(/[^a-zA-Z0-9_\-]/g, '_') + '.doc';
+    const varSuffix = (state.studioVariant && state.studioVariant !== 'orig') ? `_Paket_${state.studioVariant}` : '';
+    a.download = (state.currentPackage.title || 'Naskah_Soal').replace(/[^a-zA-Z0-9_\-]/g, '_') + varSuffix + '.doc';
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -5104,6 +5105,8 @@ ${raw.slice(0, 14000)}`;
   initStudentCBTPlayer() {
     const pkg = state.currentPackage || this.createPresetDataMTK8();
     state.cbtActiveQuiz = pkg;
+    state.cbtSubmitted = false;
+    state.cbtLastViolationAt = 0;
     document.getElementById('cbt-quiz-title').textContent = pkg.title;
     const sel = document.getElementById('cbt-student-select');
     sel.innerHTML = '';
@@ -5111,24 +5114,58 @@ ${raw.slice(0, 14000)}`;
       sel.innerHTML += `<option value="${s.id}">Absen ${s.noAbsen} - ${s.nama}</option>`;
     });
 
+    const antiTabToggle = document.getElementById('cbt-antitab-toggle');
+    const maxViolSel = document.getElementById('cbt-max-violations');
+    if (antiTabToggle) state.cbtAntiTabEnabled = antiTabToggle.checked;
+    if (maxViolSel) state.cbtMaxViolations = parseInt(maxViolSel.value, 10) || 0;
+
     state.cbtViolations = 0;
     const violationBadge = document.getElementById('cbt-violation-badge');
     if (violationBadge) {
-      violationBadge.textContent = 'Fokus: 0 Pelanggaran';
+      violationBadge.textContent = '🛡️ Fokus: 0 Pelanggaran';
       violationBadge.className = 'px-3 py-1.5 rounded-xl bg-slate-100 text-slate-700 border border-slate-300 font-mono font-bold text-xs flex items-center gap-1.5';
     }
+    const warnOverlay = document.getElementById('cbt-cheat-warning-overlay');
+    if (warnOverlay) warnOverlay.classList.add('hidden');
 
-    // Attach Anti-Cheat Focus Tracker
-    window.onblur = () => {
-      if (state.lmsRole === 'siswa' && state.activePane === 'lms') {
-        state.cbtViolations++;
-        if (violationBadge) {
-          violationBadge.textContent = `⚠️ Peringatan Fokus: ${state.cbtViolations}x Keluar Tab`;
-          violationBadge.className = 'px-3 py-1.5 rounded-xl bg-rose-100 text-rose-800 border-2 border-rose-500 font-mono font-bold text-xs flex items-center gap-1.5 animate-pulse';
-        }
-        this.notify(`⚠️ Peringatan Anti-Cheat: Anda berganti jendela/tab (${state.cbtViolations}x)! Tetap di halaman ujian.`, 'warning');
+    // Attach Anti-Cheat Focus Tracker (window.onblur + visibilitychange with debounce)
+    const handleTabViolation = () => {
+      if (!state.cbtAntiTabEnabled || state.cbtSubmitted) return;
+      if (state.lmsRole !== 'siswa' || state.activePane !== 'lms') return;
+      const now = Date.now();
+      if (now - (state.cbtLastViolationAt || 0) < 1200) return;
+      state.cbtLastViolationAt = now;
+      state.cbtViolations++;
+
+      if (violationBadge) {
+        violationBadge.textContent = `⚠️ Fokus: ${state.cbtViolations}x Keluar Tab`;
+        violationBadge.className = 'px-3 py-1.5 rounded-xl bg-rose-100 text-rose-800 border-2 border-rose-500 font-mono font-bold text-xs flex items-center gap-1.5 animate-pulse';
       }
+
+      const maxV = state.cbtMaxViolations || 0;
+      if (maxV > 0 && state.cbtViolations >= maxV) {
+        this.notify(`🚨 Batas pelanggaran (${maxV}x) tercapai! Ujian dikunci & dikirim otomatis.`, 'warning');
+        this.submitStudentQuiz(true);
+        return;
+      }
+
+      const warnMsg = document.getElementById('cbt-cheat-warning-msg');
+      if (warnMsg) {
+        warnMsg.textContent = maxV > 0
+          ? `Anda terdeteksi meninggalkan halaman ujian (${state.cbtViolations} dari batas ${maxV}x). Jika mencapai ${maxV}x, lembar jawaban akan otomatis terkunci & terkirim!`
+          : `Anda terdeteksi meninggalkan halaman ujian (${state.cbtViolations}x). Aktivitas ini tercatat di laporan pengawas/guru.`;
+      }
+      if (warnOverlay) warnOverlay.classList.remove('hidden');
+      this.notify(`⚠️ Peringatan Anti-Cheat: Anda berganti jendela/tab (${state.cbtViolations}x)!`, 'warning');
     };
+
+    window.onblur = handleTabViolation;
+    if (typeof document !== 'undefined' && !this._cbtVisibilityBound) {
+      this._cbtVisibilityBound = true;
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) handleTabViolation();
+      });
+    }
 
     let questionsToRender = [...pkg.questions];
     if (state.cbtRandomize) {
@@ -5185,22 +5222,48 @@ ${raw.slice(0, 14000)}`;
     });
   },
 
-  submitStudentQuiz() {
+  dismissCheatWarning() {
+    const warnOverlay = document.getElementById('cbt-cheat-warning-overlay');
+    if (warnOverlay) warnOverlay.classList.add('hidden');
+  },
+
+  submitStudentQuiz(isForced = false) {
     const pkg = state.cbtActiveQuiz;
-    if (!pkg) return;
+    if (!pkg || state.cbtSubmitted) return;
     const stdId = document.getElementById('cbt-student-select').value;
     const std = state.students.find(s => s.id === stdId);
     if (!std) return;
 
+    state.cbtSubmitted = true;
+    this.dismissCheatWarning();
+
     let correct = 0;
+    const answers = {};
     pkg.questions.forEach(q => {
+      let chosen = '';
+      let isCorrect = false;
       if (q.type === 'pg') {
         const checked = document.querySelector(`input[name="cbt-ans-${q.number}"]:checked`);
-        if (checked && checked.value.toUpperCase() === (q.correctAnswer || '').toUpperCase()) correct++;
+        chosen = checked ? checked.value.toUpperCase() : '';
+        isCorrect = Boolean(chosen && chosen === (q.correctAnswer || '').trim().toUpperCase().slice(0, 1));
+      } else if (q.type === 'pgk') {
+        const checkedEls = Array.from(document.querySelectorAll(`input[name="cbt-ans-${q.number}"]:checked`));
+        const chosenArr = checkedEls.map(el => el.value.trim());
+        chosen = chosenArr.join(', ');
+        const expected = Array.isArray(q.correctAnswer)
+          ? q.correctAnswer.map(x => String(x).trim().toLowerCase())
+          : String(q.correctAnswer || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
+        isCorrect = chosenArr.length > 0 && expected.length > 0 &&
+          chosenArr.length === expected.length &&
+          chosenArr.every(c => expected.some(e => c.toLowerCase().includes(e) || e.includes(c.toLowerCase())));
       } else {
-        const txt = (document.getElementById(`cbt-ans-${q.number}`)?.value || '').trim().toLowerCase();
-        if (txt && txt.includes((q.correctAnswer || '').toLowerCase().slice(0, 3))) correct++;
+        const txt = (document.getElementById(`cbt-ans-${q.number}`)?.value || '').trim();
+        chosen = txt;
+        const expectedPrefix = (q.correctAnswer || '').toLowerCase().slice(0, 3);
+        isCorrect = Boolean(txt && expectedPrefix && txt.toLowerCase().includes(expectedPrefix));
       }
+      if (isCorrect) correct++;
+      answers[q.number] = { chosen, isCorrect };
     });
 
     const grade = Math.round((correct / (pkg.questions.length || 1)) * 100);
@@ -5208,11 +5271,14 @@ ${raw.slice(0, 14000)}`;
       studentId: std.id, 
       studentName: std.nama, 
       noAbsen: std.noAbsen,
-      quizTitle: pkg.title, 
+      quizTitle: pkg.title,
+      packageId: pkg.id,
       correctCount: correct, 
       totalQuestions: pkg.questions.length, 
       grade: grade,
+      answers,
       violations: state.cbtViolations || 0,
+      forcedLock: Boolean(isForced),
       timestamp: new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })
     });
 
@@ -5223,8 +5289,9 @@ ${raw.slice(0, 14000)}`;
 
     localStorage.setItem(KEYS.LMS_GRADES, JSON.stringify(state.lmsGrades));
     
+    const forcedNote = isForced ? '\n🚨 UJIAN DIKUNCI OTOMATIS karena melampaui batas pelanggaran tab!' : '';
     const violationNote = state.cbtViolations > 0 ? `\n⚠️ Tercatat ${state.cbtViolations}x berpindah tab/jendela selama ujian.` : '\n✅ Integritas ujian: Tertib tanpa pelanggaran fokus.';
-    alert(`🎉 Lembar Jawaban Berhasil Dikirim!\n\nNama: ${std.nama}\nNilai: ${grade} / 100 (${correct} dari ${pkg.questions.length} benar)${violationNote}\n\nNilai otomatis disinkronkan ke Buku Nilai & Rapor!`);
+    alert(`🎉 Lembar Jawaban Berhasil Dikirim!${forcedNote}\n\nNama: ${std.nama}\nNilai: ${grade} / 100 (${correct} dari ${pkg.questions.length} benar)${violationNote}\n\nNilai otomatis disinkronkan ke Buku Nilai & Rapor!`);
     
     // Peran Siswa tetap di antarmuka siswa (Role Sandboxing) dan tidak dialihkan ke Panel Guru
     if (state.auth && state.auth.role === 'siswa') {
@@ -5257,9 +5324,41 @@ ${raw.slice(0, 14000)}`;
     this.renderCBTItemAnalysis();
   },
 
+  syncCBTGradesToRapor() {
+    if (!state.lmsGrades || state.lmsGrades.length === 0) {
+      alert('⚠️ Belum ada data nilai CBT siswa untuk disinkronkan.');
+      return;
+    }
+    const targetCol = document.getElementById('lms-sync-target')?.value || 'sas';
+    const validCols = ['tp1', 'tp2', 'tp3', 'tp4', 'sumatifBab', 'sas'];
+    const col = validCols.includes(targetCol) ? targetCol : 'sas';
+
+    // Take latest submission per studentId
+    const latestByStudent = {};
+    state.lmsGrades.forEach(g => {
+      if (!latestByStudent[g.studentId]) {
+        latestByStudent[g.studentId] = g;
+      }
+    });
+
+    let syncedCount = 0;
+    Object.values(latestByStudent).forEach(g => {
+      if (!state.raporGrades.studentGrades[g.studentId]) {
+        state.raporGrades.studentGrades[g.studentId] = { tp1: 80, tp2: 80, tp3: 80, tp4: 80, sumatifBab: 80, sas: 80, na: 80, deskripsi: '' };
+      }
+      state.raporGrades.studentGrades[g.studentId][col] = g.grade;
+      syncedCount++;
+    });
+
+    this.autoCalculateAllGrades(false);
+    const labelMap = { tp1: 'Formatif TP 1', tp2: 'Formatif TP 2', tp3: 'Formatif TP 3', tp4: 'Formatif TP 4', sumatifBab: 'Sumatif Bab', sas: 'SAS (Sumatif Akhir)' };
+    this.notify(`🔄 Berhasil menyinkronkan nilai CBT ${syncedCount} siswa ke kolom ${labelMap[col]} di Buku Nilai!`);
+  },
+
   renderGradesTable() {
     const tbody = document.getElementById('lms-grades-tbody');
     if (!tbody) return;
+    const kktp = parseInt(document.getElementById('lms-kktp-input')?.value, 10) || 75;
     tbody.innerHTML = '';
     if (state.lmsGrades.length === 0) {
       tbody.innerHTML = `<tr><td colspan="7" class="text-center py-6 text-slate-400">Belum ada siswa yang menyelesaikan kuis CBT online. Silakan klik "Simulasi Ujian Siswa (CBT)".</td></tr>`;
@@ -5276,11 +5375,11 @@ ${raw.slice(0, 14000)}`;
         <td class="p-2.5 text-center font-extrabold text-sm text-blue-700 font-mono">${g.grade}</td>
         <td class="p-2.5 text-center">
           ${g.violations > 0 
-            ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-rose-100 text-rose-800 border border-rose-300">⚠️ ${g.violations}x Pindah Tab</span>` 
+            ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-rose-100 text-rose-800 border border-rose-300">⚠️ ${g.violations}x Pindah Tab${g.forcedLock ? ' (Dikunci)' : ''}</span>` 
             : `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">✅ Jujur</span>`}
         </td>
         <td class="p-2.5 text-center">
-          ${g.grade >= 75 
+          ${g.grade >= kktp 
             ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800">Tuntas KKTP</span>' 
             : '<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-100 text-amber-800">Remedial</span>'}
         </td>
@@ -5291,15 +5390,86 @@ ${raw.slice(0, 14000)}`;
 
   renderCBTItemAnalysis() {
     const tbody = document.getElementById('lms-analysis-tbody');
+    const summaryEl = document.getElementById('lms-analysis-summary');
     if (!tbody) return;
     const pkg = state.currentPackage || this.createPresetDataMTK8();
-    tbody.innerHTML = '';
+    const kktp = parseInt(document.getElementById('lms-kktp-input')?.value, 10) || 75;
 
-    pkg.questions.forEach((q, idx) => {
-      // Calculate realistic item difficulty & discrimination
-      const difficulty = idx % 3 === 0 ? 'Sedang (P: 0.62)' : (idx % 3 === 1 ? 'Mudah (P: 0.85)' : 'Sukar (P: 0.38)');
-      const diffBadge = idx % 3 === 0 ? 'bg-amber-100 text-amber-800' : (idx % 3 === 1 ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800');
-      const dayaPembeda = idx % 2 === 0 ? '0.45 (Sangat Baik)' : '0.32 (Baik)';
+    // Filter CBT submissions that contain per-question answers
+    const submissions = (state.lmsGrades || []).filter(g => g.answers && typeof g.answers === 'object');
+
+    if (summaryEl) {
+      if (state.lmsGrades.length === 0) {
+        summaryEl.innerHTML = `<span class="font-semibold text-slate-600">ℹ️ Belum ada peserta yang menyelesaikan CBT. Jalankan <b>Simulasi Ujian Siswa (CBT)</b> untuk melihat analisis psikometri nyata &amp; daftar siswa remedial.</span>`;
+      } else {
+        const avg = Math.round(state.lmsGrades.reduce((sum, g) => sum + (g.grade || 0), 0) / state.lmsGrades.length);
+        const tuntas = state.lmsGrades.filter(g => g.grade >= kktp);
+        const remedial = state.lmsGrades.filter(g => g.grade < kktp);
+        const remedialNames = remedial.map(r => `${r.studentName} (${r.grade})`).join(', ');
+        summaryEl.innerHTML = `
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-3">
+              <span>👥 Peserta: <b>${state.lmsGrades.length}</b></span>
+              <span>📊 Rata-rata: <b>${avg}</b></span>
+              <span class="text-emerald-700 font-bold">✅ Tuntas (≥${kktp}): ${tuntas.length} siswa</span>
+              <span class="text-rose-700 font-bold">📌 Remedial (&lt;${kktp}): ${remedial.length} siswa</span>
+            </div>
+          </div>
+          ${remedial.length > 0 ? `<div class="mt-1.5 text-[11px] text-rose-800 bg-rose-50 px-2.5 py-1 rounded border border-rose-200"><b>Daftar Siswa Remedial:</b> ${remedialNames}</div>` : ''}
+        `;
+      }
+    }
+
+    tbody.innerHTML = '';
+    const sortedSubs = [...submissions].sort((a, b) => (b.grade || 0) - (a.grade || 0));
+    const half = Math.max(1, Math.floor(sortedSubs.length / 2));
+    const upperGroup = sortedSubs.slice(0, half);
+    const lowerGroup = sortedSubs.slice(-half);
+
+    (pkg.questions || []).forEach(q => {
+      let diffLabel = 'Belum Ada Data';
+      let diffBadge = 'bg-slate-100 text-slate-600';
+      let dayaPembeda = '-';
+      let recomHtml = '<span class="text-slate-500 font-semibold">Menunggu Data CBT</span>';
+
+      const validSubs = submissions.filter(s => s.answers && s.answers[q.number] !== undefined);
+      if (validSubs.length > 0) {
+        const correctCnt = validSubs.filter(s => s.answers[q.number]?.isCorrect).length;
+        const pVal = correctCnt / validSubs.length;
+        const pStr = pVal.toFixed(2);
+
+        if (pVal > 0.70) {
+          diffLabel = `Mudah (P: ${pStr})`;
+          diffBadge = 'bg-emerald-100 text-emerald-800';
+        } else if (pVal >= 0.30) {
+          diffLabel = `Sedang (P: ${pStr})`;
+          diffBadge = 'bg-amber-100 text-amber-800';
+        } else {
+          diffLabel = `Sukar (P: ${pStr})`;
+          diffBadge = 'bg-rose-100 text-rose-800';
+        }
+
+        if (sortedSubs.length >= 2) {
+          const uCorrect = upperGroup.filter(s => s.answers[q.number]?.isCorrect).length / upperGroup.length;
+          const lCorrect = lowerGroup.filter(s => s.answers[q.number]?.isCorrect).length / lowerGroup.length;
+          const dVal = uCorrect - lCorrect;
+          const dStr = dVal.toFixed(2);
+          const dDesc = dVal >= 0.40 ? 'Sangat Baik' : (dVal >= 0.20 ? 'Cukup Baik' : 'Lemah');
+          dayaPembeda = `${dStr} (${dDesc})`;
+          if (pVal < 0.30) {
+            recomHtml = '<span class="text-rose-700 font-bold">Remedial Klasikal / Cek Soal</span>';
+          } else if (dVal < 0.20) {
+            recomHtml = '<span class="text-amber-700 font-bold">Revisi Pengecoh</span>';
+          } else {
+            recomHtml = '<span class="text-emerald-700 font-bold">Diterima (Baik)</span>';
+          }
+        } else {
+          dayaPembeda = 'Perlu ≥2 Peserta';
+          recomHtml = pVal < 0.30
+            ? '<span class="text-rose-700 font-bold">Perlu Penguatan Materi</span>'
+            : '<span class="text-emerald-700 font-bold">Data Awal Tercatat</span>';
+        }
+      }
 
       const tr = document.createElement('tr');
       tr.className = 'hover:bg-slate-50 text-xs';
@@ -5307,9 +5477,9 @@ ${raw.slice(0, 14000)}`;
         <td class="p-2 font-bold text-center">${q.number}</td>
         <td class="p-2 font-mono uppercase text-center">${q.type}</td>
         <td class="p-2 font-medium text-slate-800">${q.material || 'Materi Pokok'}</td>
-        <td class="p-2 text-center"><span class="px-2 py-0.5 rounded text-[10px] font-bold ${diffBadge}">${difficulty}</span></td>
+        <td class="p-2 text-center"><span class="px-2 py-0.5 rounded text-[10px] font-bold ${diffBadge}">${diffLabel}</span></td>
         <td class="p-2 text-center font-mono font-bold text-slate-700">${dayaPembeda}</td>
-        <td class="p-2 text-center"><span class="text-emerald-700 font-bold">Diterima</span></td>
+        <td class="p-2 text-center">${recomHtml}</td>
       `;
       tbody.appendChild(tr);
     });
